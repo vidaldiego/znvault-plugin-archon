@@ -2,7 +2,7 @@
 // an installed znvault CLI, and a Vault source checkout with installed deps.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:https';
 import { createServer } from 'node:net';
@@ -168,7 +168,9 @@ async function startVault() {
   const admin = (await api(base, 'POST', '/auth/login', { username: 'admin', password })).accessToken;
   await api(base, 'POST', '/v1/tenants', { id: 'lab', name: 'Recovery lab' }, admin, 201);
   const register = async (username, role) => {
-    const password = 'Lab-Aa9!' + randomBytes(12).toString('hex');
+    const requiredClasses = ['ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz', '1234567890', '!@#%'];
+    const password = requiredClasses.map((chars) => chars[randomInt(chars.length)]).join('') +
+      randomBytes(24).toString('base64url');
     const { user } = await api(base, 'POST', '/auth/register', { username, password,
       email: username + '@example.test', tenant_id: 'lab', role }, admin, 201);
     return { ...user, username, password };
