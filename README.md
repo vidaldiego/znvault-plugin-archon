@@ -44,6 +44,13 @@ map). A `production` config has an `api` class (1+R canary + HAProxy `haproxy`
 block) and a `workers` class (sequential, non-blocking ordering), plus a `migration`
 block with the dynamic-secrets `roleId`.
 
+## Human SSH recovery
+
+`znvault archon ssh <machine> --recovery` opens a fresh OpenSSH session using
+a prepared local catalogue and a named FIDO or independent User-Sealed
+credential. See the [operator runbook](docs/ssh-recovery.md) for preparation,
+recovery drills, rotation, revocation and lab verification.
+
 ## Key behaviors
 
 - **Service auto-detection.** `config.service` is optional; when omitted the

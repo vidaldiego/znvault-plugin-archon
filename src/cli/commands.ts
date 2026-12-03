@@ -52,6 +52,7 @@ import {
   hasActiveServerMap,
 } from '@zincapp/znvault-deploy-core';
 import { getErrorMessage } from '../utils/error.js';
+import { registerRecoveryCommands } from './recovery/commands.js';
 import {
   makeArchonRunPhase,
   probeArchonMigrationCredential,
@@ -960,6 +961,7 @@ export function archonCheckHostReachable(host: string, port: number) {
  * top-level command. Called from src/cli.ts's registerCommands.
  */
 export function registerArchonCommands(archon: Command, ctx: CLIPluginContext, deps?: DeployCommandDeps): void {
+  registerRecoveryCommands(archon, ctx);
   const deployCmd = archon.command('deploy').description('Deploy built project output to archon hosts');
   registerDeployCommands(deployCmd, ctx, deps);
 
