@@ -11,7 +11,7 @@ describe('composeEphemeralUrl', () => {
       leaseId: 'l', username: 'v-migrate-x/y', password: 'p@ss:w#rd',
       host: '203.0.113.250', port: 5432, database: 'archon',
     } as any);
-    expect(url).toBe('postgresql://v-migrate-x%2Fy:p%40ss%3Aw%23rd@203.0.113.250:5432/archon?sslmode=require&options=-c%20role%3Darchon');
+    expect(url).toBe('postgresql://v-migrate-x%2Fy:p%40ss%3Aw%23rd@203.0.113.250:5432/archon?sslmode=require&sslaccept=strict&options=-c%20role%3Darchon');
   });
   it('throws when no database on lease and no override', () => {
     expect(() => composeEphemeralUrl({ leaseId: 'l', username: 'u', password: 'p', host: 'h', port: 5432 } as any))
@@ -34,14 +34,86 @@ describe('makeArchonRunPhase orchestration', () => {
     return { events, client, spawn, settleMs: 0, now: () => 0 };
   }
 
+  function phase(d: ReturnType<typeof deps>) {
+    return makeArchonRunPhase({} as Parameters<typeof makeArchonRunPhase>[0], '/test',
+      d as unknown as Parameters<typeof makeArchonRunPhase>[2]);
+  }
+
+  it('revokes an invalid lease before it can reach Prisma', async () => {
+    const d = deps();
+    d.client.issueCredential.mockResolvedValueOnce({ ...lease, port: 6432 });
+    const run = phase(d);
+    await expect(run({roleId:'r'},'test',{})).rejects.toThrow(/direct PostgreSQL/);
+    expect(d.spawn).not.toHaveBeenCalled();
+    expect(d.client.revokeCredential).toHaveBeenCalledOnce();
+  });
+
+  it('does not report success when cleanup fails and removes signal handlers', async () => {
+    const d = deps();
+    const before = ['SIGTERM','SIGINT'].map(sig => process.listenerCount(sig));
+    d.client.revokeCredential.mockRejectedValue(new Error('sensitive error'));
+    const run = phase(d);
+    await expect(run({roleId:'r'},'test',{})).rejects.toThrow(/^Credential revocation failed\. Check the lease before continuing\.$/);
+    expect(d.client.revokeCredential).toHaveBeenCalledTimes(3);
+    expect(['SIGTERM','SIGINT'].map(sig => process.listenerCount(sig))).toEqual(before);
+  });
+
+  it('waits for close after an error and does not report a green exit', async () => {
+    const d = deps();
+    const child = new (await import('node:events')).EventEmitter();
+    d.spawn.mockReturnValueOnce(child as unknown as ReturnType<typeof d.spawn>);
+    const run = phase(d);
+    const result = run({roleId:'r'},'test',{});
+    await vi.waitFor(() => expect(d.spawn).toHaveBeenCalledOnce());
+    child.emit('error', new Error('failed signal'));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(d.client.revokeCredential).not.toHaveBeenCalled();
+    child.emit('close', 0);
+    await expect(result).rejects.toThrow(/interrupted/);
+    expect(d.client.revokeCredential).toHaveBeenCalledOnce();
+  });
+
+  it('stops at the deadline without overlapping a pending revocation', async () => {
+    vi.useFakeTimers();
+    try {
+      const d = deps();
+      d.client.revokeCredential.mockImplementationOnce(() => new Promise<void>(() => {}));
+      const run = phase(d);
+      const result = expect(run({roleId:'r'},'test',{})).rejects.toThrow(/revocation failed/);
+      await vi.advanceTimersByTimeAsync(5100);
+      await result;
+      expect(d.client.revokeCredential).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('reports both failures without leaking the underlying error', async () => {
+    const d = deps();
+    d.spawn.mockImplementationOnce(() => { throw new Error('sensitive launch error'); });
+    d.client.revokeCredential.mockRejectedValue(new Error('sensitive revoke error'));
+    const run = phase(d);
+    await expect(run({roleId:'r'},'test',{})).rejects.toThrow(/^Migration failed and revocation could not be confirmed. Check the lease.$/);
+    expect(d.client.revokeCredential).toHaveBeenCalledTimes(3);
+  });
+
+  it('uses the operator CA without permitting extra URL parameters', () => {
+    vi.stubEnv('ARCHON_MIGRATION_CA_FILE','/trust/ca name&test.crt');
+    try {
+      const url = new URL(composeEphemeralUrl(lease));
+      expect(url.searchParams.get('sslaccept')).toBe('strict');
+      expect(url.searchParams.get('sslcert')).toBe('/trust/ca name&test.crt');
+      expect(() => composeEphemeralUrl({...lease, host:'bad/?sslmode=disable'})).toThrow(/direct PostgreSQL/);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('mints 14400s, spawns prisma with the ephemeral URL, then revokes AFTER child exit', async () => {
     const d = deps();
     const runPhase = makeArchonRunPhase({ output: { info: vi.fn(), warn: vi.fn() } } as any, '/opt/archon', d as any);
     await runPhase({ roleId: 'dbr_x' } as any, 'pre-deploy', {} as any);
     expect(d.client.issueCredential).toHaveBeenCalledWith('dbr_x', { ttlSeconds: 14400 });
+    expect(d.spawn.mock.calls[0][0]).toBe('/opt/archon/node_modules/.bin/prisma');
     expect(d.spawn.mock.calls[0][1]).toContain('deploy'); // prisma migrate deploy
     expect(d.spawn.mock.calls[0][2].env.DATABASE_URL)
-      .toBe('postgresql://u:p@h:5432/archon?sslmode=require&options=-c%20role%3Darchon');
+      .toBe('postgresql://u:p@h:5432/archon?sslmode=require&sslaccept=strict&options=-c%20role%3Darchon');
     expect(d.spawn.mock.calls[0][2].env.DIRECT_URL).toBe(d.spawn.mock.calls[0][2].env.DATABASE_URL);
     // revoke happens after child-exit, never before
     expect(d.events.indexOf('revoke')).toBeGreaterThan(d.events.indexOf('child-exit'));
@@ -73,7 +145,7 @@ describe('probeArchonMigrationCredential', () => {
 
     await expect(
       probeArchonMigrationCredential({ client: {} as any }, 'dbr_x', { client }),
-    ).rejects.toThrow(/revocation failed: drop refused/);
+    ).rejects.toThrow(/revocation failed/);
     expect(client.revokeCredential).toHaveBeenCalledTimes(3);
   });
 });
