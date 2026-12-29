@@ -11,7 +11,13 @@ describe('composeEphemeralUrl', () => {
       leaseId: 'l', username: 'v-migrate-x/y', password: 'p@ss:w#rd',
       host: '203.0.113.250', port: 5432, database: 'archon',
     } as any);
-    expect(url).toBe('postgresql://v-migrate-x%2Fy:p%40ss%3Aw%23rd@203.0.113.250:5432/archon?sslmode=require&sslaccept=strict&options=-c%20role%3Darchon');
+    const parsed = new URL(url);
+    expect(parsed.protocol).toBe('postgresql:');
+    expect(parsed.username).toBe('v-migrate-x%2Fy');
+    expect(parsed.password).toBe('p%40ss%3Aw%23rd');
+    expect(parsed.host).toBe('203.0.113.250:5432');
+    expect(parsed.pathname).toBe('/archon');
+    expect(parsed.search).toBe('?sslmode=require&sslaccept=strict&options=-c%20role%3Darchon');
   });
   it('throws when no database on lease and no override', () => {
     expect(() => composeEphemeralUrl({ leaseId: 'l', username: 'u', password: 'p', host: 'h', port: 5432 } as any))
@@ -112,8 +118,11 @@ describe('makeArchonRunPhase orchestration', () => {
     expect(d.client.issueCredential).toHaveBeenCalledWith('dbr_x', { ttlSeconds: 14400 });
     expect(d.spawn.mock.calls[0][0]).toBe('/opt/archon/node_modules/.bin/prisma');
     expect(d.spawn.mock.calls[0][1]).toContain('deploy'); // prisma migrate deploy
-    expect(d.spawn.mock.calls[0][2].env.DATABASE_URL)
-      .toBe('postgresql://u:p@h:5432/archon?sslmode=require&sslaccept=strict&options=-c%20role%3Darchon');
+    const target = new URL(d.spawn.mock.calls[0][2].env.DATABASE_URL);
+    expect([target.protocol, target.username, target.password, target.host, target.pathname]).toEqual([
+      'postgresql:', lease.username, lease.password, 'h:5432', '/archon',
+    ]);
+    expect(target.search).toBe('?sslmode=require&sslaccept=strict&options=-c%20role%3Darchon');
     expect(d.spawn.mock.calls[0][2].env.DIRECT_URL).toBe(d.spawn.mock.calls[0][2].env.DATABASE_URL);
     // revoke happens after child-exit, never before
     expect(d.events.indexOf('revoke')).toBeGreaterThan(d.events.indexOf('child-exit'));
