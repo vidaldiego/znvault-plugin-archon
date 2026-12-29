@@ -1,9 +1,12 @@
-import { describe, it, expect, vi } from 'vitest';
+import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import {
   composeEphemeralUrl,
   makeArchonRunPhase,
   probeArchonMigrationCredential,
 } from '../src/cli/migration-runner.js';
+
+beforeEach(() => { vi.stubEnv('ARCHON_MIGRATION_CA_FILE', undefined); });
+afterEach(() => { vi.unstubAllEnvs(); });
 
 describe('composeEphemeralUrl', () => {
   it('percent-encodes user + password and pins sslmode=require, direct port', () => {
@@ -43,6 +46,38 @@ describe('makeArchonRunPhase orchestration', () => {
   function phase(d: ReturnType<typeof deps>) {
     return makeArchonRunPhase({} as Parameters<typeof makeArchonRunPhase>[0], '/test',
       d as unknown as Parameters<typeof makeArchonRunPhase>[2]);
+  }
+
+  for (const mode of ['probe', 'deploy'] as const) {
+    for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+      it(mode + ' revokes without launching after ' + sig + ' during issuance', async () => {
+        const d = deps();
+        const previous = process.listeners(sig);
+        d.client.issueCredential.mockImplementationOnce(async () => {
+          const added = process.listeners(sig).filter(listener => !previous.includes(listener));
+          expect(added).toHaveLength(1);
+          added[0](sig);
+          return lease;
+        });
+        const result = mode === 'deploy' ? phase(d)({roleId:'r'},'test',{})
+          : probeArchonMigrationCredential({} as any, 'r', d as any);
+        await expect(result).rejects.toThrow(/interrupted/);
+        expect(d.spawn).not.toHaveBeenCalled();
+        expect(d.client.revokeCredential).toHaveBeenCalledOnce();
+        expect(process.listeners(sig)).toEqual(previous);
+      });
+    }
+    it(mode + ' removes listeners if issuance fails', async () => {
+      const d = deps();
+      const before = ['SIGTERM','SIGINT'].map(sig => process.listenerCount(sig));
+      d.client.issueCredential.mockRejectedValueOnce(new Error('not issued'));
+      const result = mode === 'deploy' ? phase(d)({roleId:'r'},'test',{})
+        : probeArchonMigrationCredential({} as any, 'r', d as any);
+      await expect(result).rejects.toThrow(/not issued/);
+      expect(d.spawn).not.toHaveBeenCalled();
+      expect(d.client.revokeCredential).not.toHaveBeenCalled();
+      expect(['SIGTERM','SIGINT'].map(sig => process.listenerCount(sig))).toEqual(before);
+    });
   }
 
   it('revokes an invalid lease before it can reach Prisma', async () => {

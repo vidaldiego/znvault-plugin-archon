@@ -108,21 +108,22 @@ export async function probeArchonMigrationCredential(
   deps?: { client?: RunnerDeps['client'] },
 ): Promise<void> {
   const client = deps?.client ?? makeDynamicSecretsClient(makeVaultHttpAdapter(ctx.client));
-  const lease = await client.issueCredential(roleId, { ttlSeconds: CREDENTIAL_PROBE_TTL_SECONDS });
-  let validationError: unknown;
-
+  let interrupted = false;
+  const onSignal = () => { interrupted = true; };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
   try {
-    // Build the exact URL shape used by Prisma. Never return or log it: it
-    // contains the short-lived password.
-    composeEphemeralUrl(lease);
-  } catch (error) {
-    validationError = error;
+    const lease = await client.issueCredential(roleId, { ttlSeconds: CREDENTIAL_PROBE_TTL_SECONDS });
+    try {
+      if (!interrupted) composeEphemeralUrl(lease);
+    } finally {
+      await revokeCredentialStrict(client, lease.leaseId);
+    }
+    if (interrupted) throw new Error('Credential probe interrupted.');
+  } finally {
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
   }
-
-  // A green preflight requires proven cleanup. Revocation errors therefore
-  // are fatal both here and during a migration.
-  await revokeCredentialStrict(client, lease.leaseId);
-  if (validationError !== undefined) throw validationError;
 }
 
 export type RunPhaseFn = (
@@ -136,19 +137,9 @@ export type RunPhaseFn = (
  * lease scoped to `migration.roleId`, runs the project-local `prisma migrate deploy`
  * against it, and revokes the lease once the child has fully exited.
  *
- * Teardown ordering is load-bearing: the lease must stay valid for the
- * entire lifetime of the `prisma migrate deploy` child process, and must
- * be revoked only after that process has terminated (never while the
- * connection could still be in use). This is enforced by structure, not
- * by a check: the `spawn` promise resolves/rejects only from the child's
- * `close` event (an error alone does not imply exit), and
- * the settle-then-revoke sequence lives in a `finally` wrapped around
- * that promise — so it can only run once the child promise has settled.
- *
- * On SIGINT/SIGTERM, the signal handler kills the child (not the lease);
- * the awaited spawn promise then settles via the child's own `close`
- * event, and the same `finally` performs settle+revoke. This guarantees
- * revoke-after-exit on both the happy path and the interrupted path.
+ * Register before issuance so an interrupt cannot strand a returned lease.
+ * Do not launch Prisma after an interrupt. If it is already running, wait
+ * for close (error alone does not imply exit) before revoking.
  */
 export function makeArchonRunPhase(
   ctx: CLIPluginContext,
@@ -160,7 +151,6 @@ export function makeArchonRunPhase(
     const spawn = deps?.spawn ?? nodeSpawn;
     const settleMs = deps?.settleMs ?? REVOKE_SETTLE_MS;
 
-    const lease = await client.issueCredential(migration.roleId, { ttlSeconds: LEASE_TTL_SECONDS });
     let child: ReturnType<typeof nodeSpawn> | undefined;
     let interrupted = false;
     let failed = false;
@@ -175,37 +165,41 @@ export function makeArchonRunPhase(
     process.on('SIGTERM', onSignal);
 
     try {
-      ctx.output?.info?.(`[archon] ${phase} lease ${lease.leaseId} (TTL ${LEASE_TTL_SECONDS}s)`);
-      const url = composeEphemeralUrl(lease, migration.database ?? deps?.dbOverride);
-      await new Promise<void>((resolve, reject) => {
-        child = spawn(resolvePath(projectPath, 'node_modules/.bin/prisma'), ['migrate', 'deploy'], {
-          cwd: projectPath,
-          env: { ...process.env, DATABASE_URL: url, DIRECT_URL: url },
-          stdio: ['ignore', 'inherit', 'inherit'],
+      const lease = await client.issueCredential(migration.roleId, { ttlSeconds: LEASE_TTL_SECONDS });
+      try {
+        if (interrupted) throw new Error('Migration interrupted during credential issuance.');
+        ctx.output?.info?.(`[archon] ${phase} lease ${lease.leaseId} (TTL ${LEASE_TTL_SECONDS}s)`);
+        const url = composeEphemeralUrl(lease, migration.database ?? deps?.dbOverride);
+        await new Promise<void>((resolve, reject) => {
+          child = spawn(resolvePath(projectPath, 'node_modules/.bin/prisma'), ['migrate', 'deploy'], {
+            cwd: projectPath,
+            env: { ...process.env, DATABASE_URL: url, DIRECT_URL: url },
+            stdio: ['ignore', 'inherit', 'inherit'],
+          });
+          child.on('error', () => { failed = true; });
+          child.on('close', (code) => {
+            if (failed || interrupted) reject(new Error('Prisma process failed or was interrupted'));
+            else if (code !== 0) reject(new Error(`prisma migrate deploy exited ${code}`));
+            else resolve();
+          });
         });
-        child.on('error', () => { failed = true; });
-        child.on('close', (code) => {
-          if (failed || interrupted) reject(new Error('Prisma process failed or was interrupted'));
-          else if (code !== 0) reject(new Error(`prisma migrate deploy exited ${code}`));
-          else resolve();
-        });
-      });
-    } catch (error) {
-      failed = true;
-      migrationError = error;
-    }
+      } catch (error) {
+        failed = true;
+        migrationError = error;
+      }
 
-    try {
-      if (child && settleMs > 0) await new Promise((r) => setTimeout(r, settleMs));
-      await revokeCredentialStrict(client, lease.leaseId, 'migration complete');
-    } catch (error) {
-      if (failed) throw new Error('Migration failed and revocation could not be confirmed. Check the lease.');
-      throw error;
+      try {
+        if (child && settleMs > 0) await new Promise((r) => setTimeout(r, settleMs));
+        await revokeCredentialStrict(client, lease.leaseId, 'migration complete');
+      } catch (error) {
+        if (failed) throw new Error('Migration failed and revocation could not be confirmed. Check the lease.');
+        throw error;
+      }
+      if (failed) throw migrationError;
+      if (interrupted) throw new Error('Migration interrupted after Prisma exit. Verify its status before continuing.');
     } finally {
       process.removeListener('SIGINT', onSignal);
       process.removeListener('SIGTERM', onSignal);
     }
-    if (failed) throw migrationError;
-    if (interrupted) throw new Error('Migration interrupted after Prisma exit. Verify its status before continuing.');
   };
 }
